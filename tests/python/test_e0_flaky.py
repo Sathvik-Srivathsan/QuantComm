@@ -41,7 +41,7 @@ def test_persistent_failure_stays_red(monkeypatch):
 
     def always_fail(build, repo):
         calls.append(1)
-        return _FakeReport("fail"), {"c_sha256": False}
+        return _FakeReport("fail"), {"c_sha256": False}, {}
 
     monkeypatch.setattr(gate, "evaluate", always_fail)
     report, _, _cases = gate._evaluate_with_rerun(Path("."), REPO)
@@ -60,7 +60,7 @@ def test_flaky_pass_is_recorded_not_laundered(monkeypatch):
 
     def flaky(build, repo):
         calls.append(1)
-        return _FakeReport(seq[min(len(calls) - 1, len(seq) - 1)]), {}
+        return _FakeReport(seq[min(len(calls) - 1, len(seq) - 1)]), {}, {}
 
     monkeypatch.setattr(gate, "evaluate", flaky)
     report, _, _cases = gate._evaluate_with_rerun(Path("."), REPO)
@@ -74,7 +74,7 @@ def test_immediate_pass_does_not_rerun(monkeypatch):
 
     def once(build, repo):
         calls.append(1)
-        return _FakeReport("pass"), {}
+        return _FakeReport("pass"), {}, {}
 
     monkeypatch.setattr(gate, "evaluate", once)
     report, _, _cases = gate._evaluate_with_rerun(Path("."), REPO)
@@ -88,3 +88,38 @@ def test_rerun_budget_is_bounded():
     cannot distinguish flake from failure, and an unbounded loop would
     hang a CI job forever."""
     assert 1 < gate.FLAKY_RERUNS <= 10
+
+
+def test_two_tuple_evaluate_is_refused_not_silently_degraded(monkeypatch):
+    """D-11 positive control: a 2-tuple used to be tolerated, and the shim set
+    cases=None -- silently degrading every retained row to the minimal
+    fallback. That is a green gate with degraded evidence and nothing saying
+    so.
+
+    Asserted on the ARTIFACT, not just the exception type: an earlier version
+    of this test only checked that *some* error was raised, and a mutation
+    restoring the exact tolerant shim (`report, results = _ev[:2];
+    cases = None`) SURVIVED it -- the test proved the guard existed, not that
+    degradation is prevented. So drive the real chain: cases supplied with a
+    real JUnit shape must reach the retained rows, and a caller that drops
+    them must not silently produce a degraded artifact.
+    """
+    cases = {"c_sha256": {"name": "c_sha256", "classname": "c",
+                          "time": "0.5", "status": "run", "ran": True,
+                          "skipped": False, "failed": False}}
+
+    def legacy(build, repo):
+        return _FakeReport("pass"), {"c_sha256": True}
+
+    monkeypatch.setattr(gate, "evaluate", legacy)
+    try:
+        report, results, got = gate._evaluate_with_rerun(Path("."), REPO)
+    except RuntimeError as exc:
+        assert "cases" in str(exc), (
+            "the refusal must name the missing element: %s" % exc)
+        return
+    # If a tolerant shim let this through, `got` must still be the REAL cases
+    # rather than None -- otherwise every retained row degrades silently.
+    assert got == cases, (
+        "a 2-tuple was tolerated and cases were replaced by %r; retained "
+        "rows would silently degrade to the minimal fallback" % (got,))

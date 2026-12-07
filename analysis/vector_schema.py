@@ -319,8 +319,15 @@ def per_test_from_junit(case, gate_commit=None, gate_id=None):
         if duration != duration or duration in (float("inf"),
                                                 float("-inf")) or duration < 0:
             raise SchemaError("time must be finite and >= 0 for %r" % name)
+    # D-9: `level` is a SECURITY level (B-10.1), and ctest's `classname` is
+    # the suite DIRECTORY ("c" for c_sha256, "py" for the python suites) --
+    # a different quantity with a different meaning. Recording classname
+    # here published a value that looks like a level and is not one, and
+    # B-10.1's level table has not landed, so no correct value exists yet.
+    # Record the absence explicitly and track it; do not invent a level.
+    # The owning task is B-10.1 (level table); this is a placeholder.
     rec = {"schema_version": SCHEMA_VERSION, "test_name": name,
-           "level": case.get("classname"), "vector_count": total,
+           "level": None, "vector_count": total,
            "pass_count": total - bad, "fail_count": bad,
            "duration_s": duration,
            "gate_commit": gate_commit, "gate_id": gate_id}

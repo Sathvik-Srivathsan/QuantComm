@@ -305,6 +305,18 @@ def test_no_waiver_scan_has_a_working_positive_control():
 
 # --- build-ID binding / preflight -----------------------------------------
 
+def _row(i, gate_id, commit="aaa"):
+    """A real per-test retention row -- the shape the writer emits.
+
+    A4: this fixture used to write `{"schema_version": 1}` rows, so preflight's
+    row-content check could not be added without breaking the tests: they
+    depended on junk rows being accepted as evidence.
+    """
+    return {"schema_version": 1, "test_name": "c_case_%d" % i, "level": None,
+            "vector_count": 1, "pass_count": 1, "fail_count": 0,
+            "duration_s": 0.1, "gate_commit": commit, "gate_id": gate_id}
+
+
 def _write_manifest(build: Path, **kw):
     d = build / "e0"
     rec = {"commit": "aaa", "verdict": "pass", "timestamp": "T",
@@ -316,12 +328,13 @@ def _write_manifest(build: Path, **kw):
     # real JSONL beside it (unless the caller overrides the digest). It also
     # binds the COUNT: total_tests must equal the rows retained, so the
     # fixture writes as many rows as it claims (12) -- a one-row artifact
-    # beside a 12/12 claim is now refused.
+    # beside a 12/12 claim is now refused. The rows must be real records, not
+    # line-shaped placeholders, because the content is checked too.
     d.mkdir(parents=True, exist_ok=True)
     jsonl = d / "e0-gate.jsonl"
     total = rec.get("total_tests", 12)
-    jsonl.write_text("".join('{"schema_version": 1}\n' for _ in range(total)),
-                     encoding="utf-8")
+    jsonl.write_text("".join(json.dumps(_row(i, rec["gate_id"])) + "\n"
+                             for i in range(total)), encoding="utf-8")
     rec.setdefault("records_sha256", gate.records_sha256(jsonl))
     (d / "latest-gate.json").write_text(json.dumps(rec), encoding="utf-8")
     return rec

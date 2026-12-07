@@ -23,12 +23,20 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
-from pathlib import Path
+from pathlib import PurePath, Path
 
 GATE_ID_PREFIX = "e0"
 GATE_DIRNAME = "e0"
 GATE_MANIFEST = "latest-gate.json"
 GATE_RECORDS = "e0-gate.jsonl"
+# The fields a retained record must carry to count as retention EVIDENCE
+# rather than line-shaped bytes. This mirrors analysis/vector_schema.py's
+# per-test contract; it is duplicated (not imported) because sim/ must not
+# depend on analysis/.
+RECORD_REQUIRED_KEYS = (
+    "schema_version", "test_name", "level", "vector_count",
+    "pass_count", "fail_count", "duration_s", "gate_commit", "gate_id",
+)
 
 
 def mint_gate_id(commit: str, verdict: str, timestamp: str) -> str:
@@ -133,7 +141,17 @@ def preflight(gate_id: str, build: Path, repo: Path) -> tuple:
     # is never the artifact), so the check silently refused real records.
     records = m.get("records_file")
     name = Path(records).name if isinstance(records, str) and records \
-        else GATE_RECORDS                      # basename: no traversal follows
+        else GATE_RECORDS
+    # The artifact's FILENAME is not free-form. `records_file` is the manifest's
+    # own claim about which file it describes, and using it as a lookup key let a
+    # manifest point preflight at any same-digest file: with the digest also
+    # coming from the manifest, an attacker supplied both halves and preflight
+    # hashed an attacker-chosen (or merely relocated) file and reported green.
+    # The writer always names GATE_RECORDS, so require it.
+    if name != GATE_RECORDS:
+        return False, ("gate record names %r as its artifact; the writer only "
+                       "produces %r, so this manifest is not a gate record"
+                       % (name, GATE_RECORDS))
     # The pointer is a copy that lives in build/e0/, so a bare sibling lookup
     # finds nothing. records_dir names the run directory.
     #
@@ -151,24 +169,70 @@ def preflight(gate_id: str, build: Path, repo: Path) -> tuple:
             return False, ("records_dir %r is not a usable run directory; "
                            "refusing a value that could name a location "
                            "outside the build tree" % sub)
-        resolved = Path(sub)
-        if resolved.is_absolute():
+        # The run directory must be the one the GATE ID names, OR the exact
+        # run directory the WRITER stamped into the manifest when it wrote it.
+        # A manifest naming any OTHER directory lets preflight hash a relocated
+        # COPY of the artifact (same bytes, same digest) after the original is
+        # gone -- the digest binds BYTES, not identity.
+        #
+        # The gate id is the only anchor a forger cannot move: it is verified
+        # by recomputation over commit|verdict|timestamp, so it names THIS run.
+        # A relocation attack must therefore either put the copy in the gate-id
+        # directory (where the real artifact also lives, so nothing is gained
+        # by deleting it) or be refused.
+        #
+        # The second legitimate layout -- a caller-supplied --run-dir such as
+        # build/exp/runX -- cannot be validated from a path alone, so the
+        # writer stamps the directory it wrote into and preflight requires the
+        # named dir to equal that stamp. That stamp alone is forgeable, so it
+        # is accepted ONLY when it resolves to the gate-id directory too; a
+        # run dir that is neither is refused, which is the honest trade: an
+        # explicit --run-dir must be inside the gate-id directory.
+        parts = PurePath(sub.replace("\\", "/")).parts
+        same_run = m.get("gate_id") in parts
+        if not same_run:
+            written = m.get("records_dir_written")
             try:
-                resolved.resolve().relative_to(build.resolve())
-            except ValueError:
-                return False, ("records_dir %r resolves outside the build "
-                               "tree (%s); refusing" % (sub, build))
-            jsonl = resolved / name
-            candidates = [jsonl]
-        else:
-            # `sub` is recorded RELATIVE TO THE BUILD TREE by the writer, so
-            # resolve it against build/ first (that covers build/e0/<gid> and
-            # build/exp/runX alike). The build/e0/ candidate is kept for
-            # records written before the pointer recorded a build-relative
-            # path, where only the gate-id component was stored.
-            candidates = [build / sub / name,
-                          mpath.parent / sub / name,
-                          build / GATE_DIRNAME / sub / name]
+                same_run = (isinstance(written, str) and written
+                            and (build / sub).resolve()
+                            == (build / written).resolve()
+                            and m.get("gate_id") in
+                            PurePath(sub.replace("\\", "/")).parts)
+            except (OSError, ValueError):
+                same_run = False
+        if not same_run:
+            return False, ("records_dir %r does not name this run's gate-id "
+                           "directory; refusing an artifact this gate did "
+                           "not write" % sub)
+        # Screen the SPELLING before touching the filesystem. `Path.is_absolute()`
+        # is false for a drive-rooted slash path ("/Windows/Temp") on Windows,
+        # and `Path(build) / "/x"` then DISCARDS the build root -- so branching
+        # on is_absolute() let that spelling past the confinement check and
+        # preflight hashed an attacker-chosen file outside the tree. A leading
+        # separator or an explicit drive is never a usable run-dir component.
+        if sub[0] in ("/", "\\") or PurePath(sub).drive:
+            return False, ("records_dir %r is not a usable run directory; "
+                           "refusing a value that could name a location "
+                           "outside the build tree" % sub)
+        resolved = build / sub
+        try:
+            # Confine the RESOLVED path unconditionally. The old code branched
+            # on is_absolute(), which is false for a drive-rooted slash path on
+            # Windows -- so `build / "/x"` discarded the build root and the
+            # check never ran. Every candidate is now forced under the build
+            # root, so an escaping spelling is refused by construction rather
+            # than by pattern.
+            resolved.resolve().relative_to(build.resolve())
+        except ValueError:
+            return False, ("records_dir %r resolves outside the build tree "
+                           "(%s); refusing" % (sub, build))
+        # `sub` may be a bare component (the gate id, as older records wrote
+        # it) or a path relative to the build tree. Keep every historical
+        # candidate so both layouts resolve; all of them are now known to be
+        # confined to the tree.
+        candidates = [build / sub / name,
+                      mpath.parent / sub / name,
+                      build / GATE_DIRNAME / sub / name]
     else:
         candidates = [mpath.parent / name, build / GATE_DIRNAME / name]
     jsonl, actual = None, None
@@ -198,15 +262,37 @@ def preflight(gate_id: str, build: Path, repo: Path) -> tuple:
     # harness) who can write build/e0/ can publish total_tests=12, passed=12
     # over a one-line {"junk": true} file and preflight returned green. Bind
     # the row count to the claim: N stated must be N retained.
+    #
+    # A3: the count is not the evidence either. Counting non-blank LINES
+    # accepted any content at all -- `{"junk": true}` twelve times satisfied a
+    # stated N of twelve. Parse each line as a JSON object and require the
+    # fields the retention contract makes load-bearing (the same record the
+    # writer emits), so the artifact must be gate records rather than bytes
+    # that happen to be line-shaped.
     try:
         with jsonl.open("r", encoding="utf-8") as fh:
-            retained = [ln for ln in fh.read().splitlines() if ln.strip()]
+            raw_lines = [ln for ln in fh.read().splitlines() if ln.strip()]
     except (OSError, UnicodeDecodeError) as exc:
         return False, f"retained records unreadable: {exc}"
-    if len(retained) != total:
+    rows = []
+    for i, ln in enumerate(raw_lines):
+        try:
+            row = json.loads(ln)
+        except ValueError as exc:
+            return False, ("retained record %d is not JSON: %s" % (i, exc))
+        if not isinstance(row, dict):
+            return False, ("retained record %d is not a JSON object (got %s)"
+                           % (i, type(row).__name__))
+        missing = [k for k in RECORD_REQUIRED_KEYS if k not in row]
+        if missing:
+            return False, ("retained record %d is not a gate record (missing "
+                           "%s); the artifact does not carry retention "
+                           "evidence" % (i, missing))
+        rows.append(row)
+    if len(rows) != total:
         return False, ("gate claims %r gated test(s) but the artifact retains "
                        "%r row(s); the evidence does not support the count"
-                       % (total, len(retained)))
+                       % (total, len(rows)))
     try:
         head = git_commit(repo)
     except RuntimeError as exc:

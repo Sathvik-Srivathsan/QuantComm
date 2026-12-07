@@ -119,6 +119,32 @@ def test_bootstrap_on_a_constant_sample_is_a_degenerate_ci():
     assert lo == hi == 2.0
 
 
+def test_bootstrap_uses_the_seed_to_drive_the_resample():
+    """The old "different seeds differ" test compared whole return tuples, and
+    the seed is ECHOED in the tuple -- so it passed even when the resample
+    ignored the seed entirely. Assert the INTERVAL depends on the seed, on a
+    sample where resampling genuinely changes the bounds."""
+    d = [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5]
+    a = bootstrap_ci(d, n=4000, seed=1)
+    b = bootstrap_ci(d, n=4000, seed=7)
+    assert (a[0], a[1]) != (b[0], b[1]), "the interval ignored the seed"
+    # ...and the seed is still recorded, so a run is reproducible.
+    assert bootstrap_ci(d, n=4000, seed=1) == a
+
+
+def test_bootstrap_bounds_bracket_the_observed_mean():
+    """A degenerate sample cannot tell a working percentile bootstrap from
+    `return (diffs[0], diffs[0])`. Use a spread sample and assert the interval
+    brackets the mean and is strictly tighter than the raw range."""
+    d = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+    lo, hi, _ = bootstrap_ci(d, n=4000, seed=5)
+    assert lo < sum(d) / len(d) < hi
+    assert lo > min(d) and hi < max(d)
+    # A 99% CI must be at least as wide as the 80% CI over the same resamples.
+    lo80, hi80, _ = bootstrap_ci(d, n=4000, seed=5, level=0.80)
+    assert (hi - lo) >= (hi80 - lo80)
+
+
 # ---- effect size ----
 def test_effect_size_mean_and_d_on_hand_data():
     d = [-2.0, -1.0, 0.0, 1.0, 2.0, 3.0]
@@ -324,6 +350,50 @@ def test_gate_refuses_absent_manifest():
     assert "manifest" in str(e.value)
 
 
+def test_gate_accepts_a_real_producer_manifest_with_extra_keys():
+    """A1: the whitelist admitted exactly four keys, which matched no real
+    producer -- runner.py emits 13 and campaign.py emits 9 -- so the gate
+    refused every genuine manifest and accepted only hand-written ones.
+    phase5-detailed.md :807 requires "per-vector JSONL + manifest" and pins no
+    key set, so extra keys are the producer's business, not a fault."""
+    from analysis.stats import gate_contract
+    m = dict(_manifest())
+    # The fields sim/qcsim/runner.py actually writes alongside the ones the
+    # gate reads (B-51's manifest schema).
+    m.update({"manifest_id": "E5-t0000-S2", "code_hash": "c" * 16,
+              "seed_hex": "ab" * 32, "trace_ids": ["t0"], "scenario": "s",
+              "mode": "paired", "systems": ["S2", "S5"],
+              "backend": "mlkem-native-2.0.0",
+              "output_tag": "SIM-x", "e0_gate_id": m["gate_preflight"]})
+    g = gate_contract(1, 1, [_pv(0)], manifest=m)
+    assert g["manifest_ok"] is True
+
+
+def test_gate_still_refuses_a_manifest_missing_a_field_it_reads():
+    """The relaxation above must not become permissiveness: the fields the gate
+    READS are still required and still screened."""
+    from analysis.stats import gate_contract
+    for drop in ("gate_preflight", "model_pin", "code_hash",
+                 "assumption_log_version"):
+        bad = dict(_manifest())
+        del bad[drop]
+        with pytest.raises(StatsError, match="must be a non-empty string"):
+            gate_contract(1, 1, [_pv(0)], manifest=bad)
+
+
+def test_gate_refuses_whitespace_only_row_provenance():
+    """F1: `if not r["gate_commit"]` accepted any non-empty string, so a row
+    whose gate_commit was "   " satisfied "carries provenance" while naming no
+    commit at all. The manifest fields already refused surrounding whitespace;
+    the row's provenance was never given the same screen."""
+    from analysis.stats import gate_contract
+    for bad in ("   ", "\t", "\n", " abc", "abc "):
+        rec = _pv(0)
+        rec["gate_commit"] = bad
+        with pytest.raises(StatsError, match="no usable gate_commit"):
+            gate_contract(1, 1, [rec], manifest=_manifest())
+
+
 def test_gate_refuses_empty_or_non_mapping_manifest():
     from analysis.stats import gate_contract
     # Valid records, so the ONLY thing that can refuse is the manifest: with
@@ -380,3 +450,81 @@ def test_determinism_hash_is_stable_across_calls():
     from analysis.stats import determinism_hash
     payloads = [{"a": 1, "b": "x"}, {"c": 2}]
     assert determinism_hash(payloads) == determinism_hash(payloads)
+
+
+# ---- coverage holes found by the blind audit (F1/F2/F3 of test_stats) ----
+def test_gate_refuses_a_vector_record_that_did_not_pass():
+    """F1: a record set in which 100% of vectors failed must not publish as
+    manifest_ok. Every prior test built records with passed=True, so the
+    `passed` screen was dead code as far as the suite was concerned."""
+    from analysis.stats import gate_contract
+    with pytest.raises(StatsError) as e:
+        gate_contract(1, 1, [_pv(0, passed=False)], manifest=_manifest())
+    assert "did not pass" in str(e.value)
+    # ...and a mixed set is refused on the failing element.
+    with pytest.raises(StatsError) as e:
+        gate_contract(2, 2, [_pv(0), _pv(1, passed=False)],
+                      manifest=_manifest())
+    assert "kat-000001" in str(e.value)
+
+
+def test_gate_refuses_a_row_whose_gate_id_differs_from_the_manifest():
+    """F2: the row->manifest gate_id binding was never exercised, because
+    every fixture set the row's gate_id EQUAL to the manifest's value. A row
+    carrying a different (well-formed) id must be refused."""
+    from analysis.stats import gate_contract
+    other = "e0-" + "b" * 16
+    with pytest.raises(StatsError) as e:
+        gate_contract(1, 1, [_pv(0, gate_id=other)], manifest=_manifest())
+    assert "gate_id !=" in str(e.value)
+
+
+def test_gate_refuses_a_whitespace_padded_manifest_field():
+    """F3: the whitespace screen's own branch was only reachable for a
+    NON-sentinel field, and no test fed one. Padding the sentinel is caught by
+    the sentinel check, which masked this branch."""
+    from analysis.stats import gate_contract
+    man = _manifest()
+    man["model_pin"] = "  m1  "
+    with pytest.raises(StatsError) as e:
+        gate_contract(1, 1, [_pv(0)], manifest=man)
+    assert "whitespace" in str(e.value)
+
+
+def test_gate_accepts_a_real_runner_manifest():
+    """The ExperimentRunner shape: the gate id lives under `e0_gate_id` and
+    gate_preflight carries the STATE ("verified"), with `assumption_version`
+    and no `model_pin`. Hand-built fixtures hid this producer/consumer break --
+    gate_contract refused every genuine runner manifest."""
+    from analysis.stats import gate_contract
+    man = {"gate_preflight": "verified", "e0_gate_id": "e0-0123456789abcdef",
+           "code_hash": "c" * 16, "assumption_version": "b43-device-2"}
+    g = gate_contract(1, 1, [_pv(0)], manifest=man)
+    assert g["manifest_ok"] is True
+
+
+def test_gate_accepts_a_real_campaign_manifest():
+    """The CampaignManifest shape (the one the original code was written
+    against) must keep working."""
+    from analysis.stats import gate_contract
+    g = gate_contract(1, 1, [_pv(0)], manifest=_manifest())
+    assert g["manifest_ok"] is True
+
+
+def test_gate_still_refuses_a_runner_manifest_whose_gate_never_ran():
+    """Alias tolerance must not become a bypass: a runner manifest whose
+    preflight state AND id are both the not-required sentinel is refused."""
+    from analysis.stats import gate_contract
+    man = {"gate_preflight": "not-required", "e0_gate_id": "not-required",
+           "code_hash": "c" * 16, "assumption_version": "b43-device-2"}
+    with pytest.raises(StatsError) as e:
+        gate_contract(1, 1, [_pv(0)], manifest=man)
+    assert "not-required" in str(e.value)
+
+
+def test_holm_bonferroni_refuses_nan_inf_and_out_of_range_p_values():
+    """NaN must not be silently turned into 1.0 by min(1.0, (m - i) * nan)."""
+    from analysis.stats import holm_bonferroni
+    for bad in (float("nan"), float("inf"), float("-inf"), -0.01, 1.01):
+        with pytest.raises(StatsError):
+            holm_bonferroni({"c1": 0.01, "c2": bad}, ["c1", "c2"])

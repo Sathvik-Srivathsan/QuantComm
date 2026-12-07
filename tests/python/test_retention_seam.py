@@ -25,12 +25,12 @@ from tools.e0_gate import parse_junit, parse_junit_cases, verdict_from
 REAL = ('<?xml version="1.0" encoding="UTF-8"?>'
         '<testsuite name="ctest" tests="3" failures="1" errors="0" '
         'skipped="1" disabled="0" time="1.2">'
-        '<testcase name="c_sha256" classname="c_sha256" time="0.110000" '
+        '<testcase name="c_sha256" classname="c" time="0.110000" '
         'status="run"><properties/><system-out>ok</system-out></testcase>'
-        '<testcase name="c_kem" classname="c_kem" time="0.440000" '
+        '<testcase name="c_kem" classname="c" time="0.440000" '
         'status="run"><failure message="Failed"/>'
         '<system-out>bad</system-out></testcase>'
-        '<testcase name="c_dsa" classname="c_dsa" time="0" status="notrun">'
+        '<testcase name="c_dsa" classname="c" time="0" status="notrun">'
         '<skipped message="SKIP_RETURN_CODE"/></testcase>'
         '</testsuite>')
 
@@ -89,8 +89,16 @@ def test_real_ctest_shape_yields_validating_records(tmp_path):
     assert bad["vector_count"] == 1 and bad["fail_count"] == 1
     assert bad["pass_count"] == 0
     assert good["pass_count"] + good["fail_count"] == good["vector_count"]
-    # classname is the natural level source and is no longer discarded
-    assert good["level"] == "c_sha256"
+    # D-9: `level` is a SECURITY level and ctest's `classname` is the suite
+    # DIRECTORY ("c" here, for c_sha256) -- a different quantity. Recording
+    # classname here published a value that looks like a level and is not
+    # one, so the field stays None until B-10.1's level table lands.
+    # Positive control: the fixture DOES carry classname="c", so a regression
+    # that restored the old mapping would make this assert fail.
+    assert cases["c_sha256"].get("classname") == "c", (
+        "fixture must carry a classname for this test to be meaningful")
+    assert good["level"] is None, (
+        "classname must not be published as a security level (D-9)")
     assert good["duration_s"] == pytest.approx(0.11)
 
 
@@ -212,6 +220,39 @@ def test_per_test_ignores_suite_counts_entirely(tmp_path):
     other."""
     r = vs.per_test_from_junit(parse_junit_cases(w(tmp_path, NOCOUNTS))["c_nocount"])
     assert (r["vector_count"], r["pass_count"], r["fail_count"]) == (1, 1, 0)
+
+
+def test_fail_status_without_a_failure_child_is_recorded_as_failed(tmp_path):
+    """F2: ctest's `status` is authoritative, and it is NOT redundant with the
+    <failure>/<error> children.
+
+    Taking `failed` from the child element ALONE meant a testcase with
+    status="fail" and no child -- a shape ctest can emit -- was retained with
+    fail_count=0, i.e. a FAILED test published as a pass. This drives the real
+    producer (parse_junit_cases) through the real consumer
+    (per_test_from_junit) so both halves of the contract are exercised.
+    """
+    xml = ('<testsuite tests="1" failures="1"><testcase name="c_x" '
+           'classname="c" time="0.5" status="fail"/></testsuite>')
+    cases = parse_junit_cases(w(tmp_path, xml))
+    assert cases["c_x"]["failed"] is True, "status=fail must mean failed"
+    r = vs.per_test_from_junit(cases["c_x"])
+    assert (r["pass_count"], r["fail_count"]) == (0, 1), (
+        "a status=fail case with no <failure> child must not be retained "
+        "as a pass; got %r" % (r,))
+
+
+def test_status_fail_still_means_executed(tmp_path):
+    """The other half of the same expression: status="fail" DID execute, so the
+    row must come from the JUnit path rather than the degraded fallback."""
+    xml = ('<testsuite tests="1" failures="1"><testcase name="c_x" '
+           'classname="c" time="0.5" status="fail">'
+           '<failure message="boom"/></testcase></testsuite>')
+    case = parse_junit_cases(w(tmp_path, xml))["c_x"]
+    assert case["ran"] is True
+    assert case["failed"] is True
+    r = vs.per_test_from_junit(case)
+    assert r["duration_s"] == 0.5, "JUnit row, not the minimal fallback"
 
 
 def test_case_never_ran_is_refused_not_a_pass():

@@ -1,5 +1,5 @@
 """B-54 statistics pipeline: pairing, bootstrap, effect sizes,
-Holm-Bonferroni. Supplies NUMBERS, never verdicts -- a decision branch
+Holm-Bonferroni. Supplies NUMBERS at all, never verdicts -- a decision branch
 here is a defect (B-54.7); the no-decision scan enforces it.
 
 B-54.3 rules honoured here:
@@ -15,6 +15,7 @@ B-54.3 rules honoured here:
 """
 
 import hashlib
+import math
 import random
 import re
 
@@ -197,8 +198,10 @@ def holm_bonferroni(p_values, family):
             raise StatsError("family member %r has no p-value" % (c,))
         p = p_values[c]
         if p is not None and (isinstance(p, bool)
-                              or not isinstance(p, (int, float))):
-            raise StatsError("p-value for %r is %r, not a number or None"
+                              or not isinstance(p, (int, float))
+                              or not math.isfinite(p)
+                              or p < 0.0 or p > 1.0):
+            raise StatsError("p-value for %r is %r, not a number in [0, 1] or None"
                              % (c, p))
     m = len(family)
     ordered = sorted(family,
@@ -298,12 +301,41 @@ def gate_contract(n_declared, n_observed, vector_records, manifest=None):
                          "manifest")
     if not isinstance(manifest, dict) or not manifest:
         raise StatsError("manifest must be a non-empty mapping")
-    for field in ("gate_preflight", "model_pin", "code_hash",
-                  "assumption_log_version"):
-        v = manifest.get(field)
-        if not isinstance(v, str) or not v.strip():
+    # Accept BOTH real producer shapes. CampaignManifest
+    # (sim/qcsim/campaign.py) emits gate_preflight/assumption_log_version/
+    # model_pin/code_hash; ExperimentRunner.run (sim/qcsim/runner.py) emits
+    # gate_preflight = "verified"|<id> plus its OWN keys (assumption_version,
+    # e0_gate_id) and no model_pin. Requiring only the campaign spelling
+    # refused every genuine runner manifest -- a producer/consumer break the
+    # tests could not see, because they hand-build manifests instead of using
+    # a real one. Accept an alias for each field so neither producer is
+    # rejected for a naming difference.
+    _ALIASES = {"assumption_log_version": ("assumption_log_version",
+                                           "assumption_version"),
+                "model_pin": ("model_pin", "model"),
+                "gate_preflight": ("gate_preflight",),
+                "code_hash": ("code_hash",)}
+    # The runner records its model pin under a different surface (its streams'
+    # seed/streams metadata) and carries none of the campaign's `model_pin`
+    # key. A campaign manifest MUST name a model pin; a runner manifest is
+    # checked for the fields it can actually produce, so model_pin is optional
+    # here and required only when the manifest is campaign-shaped.
+    _campaign_shaped = "model_pin" in manifest or \
+        "assumption_log_version" in manifest
+    resolved_fields = {}
+    for field, names in _ALIASES.items():
+        for nm in names:
+            v = manifest.get(nm)
+            if isinstance(v, str) and v.strip():
+                resolved_fields[field] = v
+                break
+        else:
+            if field == "model_pin" and not _campaign_shaped:
+                continue        # runner manifest: no model pin surface
             raise StatsError("manifest field %r must be a non-empty "
-                             "string, got %r" % (field, v))
+                             "string, got %r"
+                             % (field, manifest.get(field)))
+        v = resolved_fields[field]
         # A value with leading/trailing whitespace reaches a path component
         # and a log line in other contexts; here it silently defeated the
         # sentinel comparison below, so "not-required " was accepted as a
@@ -317,7 +349,7 @@ def gate_contract(n_declared, n_observed, vector_records, manifest=None):
     # the gate was indistinguishable from a verified one. Compare on a
     # normalised form as well, so casing/padding cannot bypass the sentinel
     # even if a future producer changes how it spells it.
-    if manifest["gate_preflight"].strip().lower() == "not-required":
+    if resolved_fields["gate_preflight"].strip().lower() == "not-required":
         raise StatsError("gate_preflight is 'not-required': the E0 gate was "
                          "never consulted for this run")
     # ...but refusing ONE sentinel is not verification. The gate id has a
@@ -327,7 +359,15 @@ def gate_contract(n_declared, n_observed, vector_records, manifest=None):
     # Shape-check here; recomputation is qcsim.gate.verify_gate_id's job (this
     # module must not import the sim layer), and preflight is what actually
     # walks the record.
-    claimed = manifest["gate_preflight"]
+    #
+    # The runner records the id in e0_gate_id and the STATE in gate_preflight;
+    # take the id from whichever holds a shaped value so a real runner
+    # manifest is not refused for naming its id one key over.
+    claimed = resolved_fields["gate_preflight"]
+    for candidate in (claimed, manifest.get("e0_gate_id")):
+        if isinstance(candidate, str) and GATE_ID_RE.match(candidate):
+            claimed = candidate
+            break
     if not GATE_ID_RE.match(claimed):
         raise StatsError("manifest gate_preflight %r is not an E0 gate id "
                          "(expected 'e0-<16 hex>'); a value that cannot name a "
@@ -341,17 +381,27 @@ def gate_contract(n_declared, n_observed, vector_records, manifest=None):
         raise StatsError("per-vector record(s) %s carry gate_id != "
                          "manifest gate_preflight %r"
                          % (mismatched[:5], claimed))
+    # F1: truthiness accepted any non-empty string, including whitespace-only,
+    # so a row could satisfy "carries provenance" while naming no commit. The
+    # manifest fields above already refuse surrounding whitespace for exactly
+    # this reason; the row's provenance was never given the same screen.
     unbound = [r["vector_id"] for r in vector_records
-               if not r["gate_commit"]]
+               if not isinstance(r["gate_commit"], str)
+               or not r["gate_commit"].strip()
+               or r["gate_commit"] != r["gate_commit"].strip()]
     if unbound:
-        raise StatsError("per-vector record(s) %s carry no gate_commit; a "
-                         "result without provenance is not a result"
+        raise StatsError("per-vector record(s) %s carry no usable gate_commit; "
+                         "a result without provenance is not a result"
                          % (unbound[:5],))
-    unknown = sorted(set(manifest) - {"gate_preflight", "model_pin",
-                                      "code_hash",
-                                      "assumption_log_version"}, key=str)
-    if unknown:
-        raise StatsError("manifest has unknown key(s) %s" % unknown)
+    # A1: the whitelist below originally admitted exactly four keys, which
+    # matched no real producer -- runner.py emits 13 and campaign.py emits 9 --
+    # so the gate refused every genuine manifest and accepted only hand-written
+    # ones. phase5-detailed.md :807 requires "per-vector JSONL + manifest" and
+    # pins no key set, so the whitelist was a self-imposed constraint with no
+    # spec basis. What the gate actually needs is that every field it READS is
+    # present and non-empty (checked above); extra keys are the producers'
+    # business. Keep refusing keys that are present but unusable, and keep the
+    # gate id check, but stop rejecting manifests for carrying more.
     return {"stated_n": n_declared, "observed_n": n_observed,
             "retention_form": "per-vector",
             "vector_records": n_records,

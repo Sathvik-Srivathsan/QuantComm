@@ -328,7 +328,8 @@ def parse_junit_cases(path) -> dict:
                 "refusing to let ordering pick the verdict")
         status = tc.get("status")
         skipped = any(ch.tag == "skipped" for ch in tc)
-        failed = any(ch.tag in ("failure", "error") for ch in tc)
+        failed = (status == "fail") or any(
+            ch.tag in ("failure", "error") for ch in tc)
         # "ran" must mean THIS TEST EXECUTED, not "it passed". CMake emits
         # status="fail" for a failed test (cmCTestTestHandler.cxx:2789-2801),
         # so treating only status=="run" as executed sent EVERY real failure
@@ -364,8 +365,8 @@ def verdict_from(results: dict) -> tuple:
     return verdict, passed, len(results)
 
 
-def run_tests(build: Path, names: tuple) -> dict:
-    """Run the named tests. Returns {name: passed}.
+def run_tests(build: Path, names: tuple) -> tuple:
+    """Run the named tests. Returns ({name: passed}, cases).
 
     -R is an anchored alternation so `c_aead` cannot match a future
     `c_aead_extra`; --output-on-failure keeps a red's evidence inline;
@@ -458,6 +459,11 @@ def write_records(run_dir: Path, report: GateReport,
         if path.exists():
             raise RuntimeError(f"refusing to overwrite {path} (G5: a re-run "
                                f"never overwrites a prior gate record)")
+    if cases:
+        missing_cases = [n for n in sorted(results) if n not in cases]
+        if missing_cases:
+            raise RuntimeError(
+                f"cases mapping is partial: {missing_cases[:5]} are absent from them")
     with jsonl.open("x", encoding="utf-8") as fh:
         for name in sorted(results):
             row = None
@@ -632,14 +638,11 @@ def _evaluate_with_rerun(build: Path, repo: Path) -> tuple:
     while True:
         attempt += 1
         _ev = evaluate(build, repo)
-        # Tolerate a 2-tuple from a caller/test double that predates the
-        # JUnit cases being threaded through; retention then falls back to
-        # the schema-valid minimal row rather than an illegal one.
-        if isinstance(_ev, tuple) and len(_ev) == 3:
-            report, results, cases = _ev
-        else:
-            report, results = _ev
-            cases = None
+        if not (isinstance(_ev, tuple) and len(_ev) == 3):
+            raise RuntimeError(
+                "evaluate() must return a 3-tuple (report, results, cases); "
+                f"got {type(_ev).__name__}")
+        report, results, cases = _ev
         if report.verdict == "pass" or attempt >= FLAKY_RERUNS:
             # H1: we ONLY break on a first-attempt pass. Once a rerun has
             # happened, a later green is NOT promoted -- otherwise a test

@@ -38,6 +38,18 @@ def _case(name, failed=False, time="0.42"):
             "status": "run", "ran": True, "failed": failed}
 
 
+def _row(i=0, gate_id="e0-0123456789abcdef", commit=COMMIT):
+    """A real per-test retention row -- the shape write_records emits.
+
+    A4: several tests here stood a junk row (`{"i": N}`) in for the artifact,
+    which meant preflight's row-content check could not be added without
+    breaking them: the tests depended on junk being accepted.
+    """
+    return {"schema_version": 1, "test_name": "c_case_%d" % i, "level": None,
+            "vector_count": 1, "pass_count": 1, "fail_count": 0,
+            "duration_s": 0.1, "gate_commit": commit, "gate_id": gate_id}
+
+
 def _read_rows(path):
     return [json.loads(line) for line in
             path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -136,7 +148,8 @@ def test_preflight_accepts_a_record_the_writer_just_published(tmp_path):
     gid = qgate.mint_gate_id(commit, "pass", TS)
 
     _, manifest = e0_gate.write_records(
-        build / "e0", _report(gid, commit=commit), {"c_a": True, "c_b": True})
+        build / "e0" / gid,
+        _report(gid, commit=commit), {"c_a": True, "c_b": True})
     e0_gate._latest_pointer(build, manifest)
 
     ok, reason = e0_gate.preflight(gid, build, repo)
@@ -409,6 +422,91 @@ def test_preflight_refuses_a_records_dir_outside_the_build_tree(tmp_path):
         assert ok is False, "%r was accepted: %s" % (value, why)
 
 
+def test_preflight_refuses_a_drive_rooted_slash_path(tmp_path):
+    """CRITICAL, found by the blind audit of the confinement fix itself.
+
+    `Path.is_absolute()` is FALSE on Windows for a drive-rooted slash path
+    ("/Users/.../Temp/x"), and `Path(build) / "/x"` DISCARDS the build root.
+    Branching on is_absolute() therefore let that spelling past the
+    confinement check, and preflight hashed an attacker-chosen file anywhere
+    on the drive and reported the gate green -- while the SAME directory
+    spelled absolutely was correctly refused. The test above missed it because
+    every value it tried was caught either by the ".." screen or by the
+    absolute branch.
+    """
+    repo, commit = _git_repo(tmp_path)
+    build = tmp_path / "build"
+    gid = qgate.mint_gate_id(commit, "pass", TS)
+    run_dir = build / "e0" / gid
+    _, manifest = e0_gate.write_records(
+        run_dir, _report(gid, commit=commit, total=1, passed=1), {"c_a": True})
+    e0_gate._latest_pointer(build, manifest)
+    assert qgate.preflight(gid, build, repo)[0] is True
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    shutil.copy(run_dir / e0_gate.GATE_RECORDS, outside / "any.jsonl")
+    # A well-formed artifact the attacker controls, digest and all.
+    slash = "/" + str(outside).replace("\\", "/").split(":", 1)[-1].lstrip("/")
+
+    pointer = build / "e0" / "latest-gate.json"
+    for value in (slash, "\\" + slash.lstrip("/"), "//" + slash.lstrip("/")):
+        body = json.loads(manifest.read_text(encoding="utf-8"))
+        body["records_dir"] = value
+        body["records_file"] = "any.jsonl"
+        pointer.write_text(json.dumps(body), encoding="utf-8")
+        ok, why = qgate.preflight(gid, build, repo)
+        assert ok is False, "drive-rooted %r was accepted: %s" % (value, why)
+
+    # And the artifact outside the tree was never read: a same-named file that
+    # DOES match the digest must still not rescue the record once records_dir
+    # is refused.
+    body = json.loads(manifest.read_text(encoding="utf-8"))
+    body["records_dir"] = slash
+    body["records_file"] = "e0-gate.jsonl"
+    shutil.copy(run_dir / e0_gate.GATE_RECORDS, outside / "e0-gate.jsonl")
+    pointer.write_text(json.dumps(body), encoding="utf-8")
+    assert qgate.preflight(gid, build, repo)[0] is False
+
+
+def test_preflight_refuses_counts_that_disagree(tmp_path):
+    """The passed_tests != total_tests screen had no test: every fixture used
+    12/12 or 1/1, so removing it left the suite green. verdict="pass" beside
+    passed_tests=0 must be refused."""
+    repo, commit = _git_repo(tmp_path)
+    build = tmp_path / "build"
+    gid = qgate.mint_gate_id(commit, "pass", TS)
+    run_dir = build / "e0" / gid
+    _, manifest = e0_gate.write_records(
+        run_dir, _report(gid, commit=commit, total=2, passed=2),
+        {"c_a": True, "c_b": True})
+    e0_gate._latest_pointer(build, manifest)
+    pointer = build / "e0" / "latest-gate.json"
+    for passed in (0, 1):
+        body = json.loads(manifest.read_text(encoding="utf-8"))
+        body["passed_tests"] = passed
+        pointer.write_text(json.dumps(body), encoding="utf-8")
+        ok, why = qgate.preflight(gid, build, repo)
+        assert ok is False, "passed=%d accepted: %s" % (passed, why)
+
+
+def test_preflight_returns_rather_than_raising_on_a_non_object_manifest(tmp_path):
+    """The module contract says refusals are RETURNED, never raised -- and the
+    non-dict guard existed precisely because json.loads returns a list/str/int
+    for other valid JSON. No test fed valid-JSON-but-not-an-object, so removing
+    the guard raised AttributeError out of preflight."""
+    repo, commit = _git_repo(tmp_path)
+    build = tmp_path / "build"
+    gid = qgate.mint_gate_id(commit, "pass", TS)
+    (build / "e0").mkdir(parents=True)
+    pointer = build / "e0" / "latest-gate.json"
+    for doc in ("[]", "null", '"pass"', "42", "true"):
+        pointer.write_text(doc, encoding="utf-8")
+        ok, why = qgate.preflight(gid, build, repo)
+        assert ok is False, "%s was accepted: %s" % (doc, why)
+        assert "not a JSON object" in why, why
+
+
 def test_gate_contract_refuses_a_padded_not_required_sentinel():
     """HIGH: "not-required " (trailing space) passed as a VERIFIED gate.
 
@@ -460,7 +558,11 @@ def test_preflight_refuses_a_count_the_artifact_cannot_support(tmp_path):
     run_dir = build / "e0" / gid
     run_dir.mkdir(parents=True)
     jsonl = run_dir / e0_gate.GATE_RECORDS
-    jsonl.write_text('{"junk": true}\n', encoding="utf-8")
+    # ONE real row, so the only fault left is the count: the manifest claims 12
+    # gated tests over a single-row artifact. (Using a junk row here would now
+    # trip the row-content check first and this would stop testing the count.)
+    jsonl.write_text(json.dumps(_row(0, gate_id=gid, commit=commit)) + "\n",
+                     encoding="utf-8")
     forged = {"commit": commit, "verdict": "pass", "timestamp": TS,
               "gate_id": gid, "total_tests": 12, "passed_tests": 12,
               "gate_preflight": gid,
@@ -474,13 +576,55 @@ def test_preflight_refuses_a_count_the_artifact_cannot_support(tmp_path):
     assert ok is False and "retains" in why, why
 
     # Positive control: the SAME manifest verifies once the artifact really
-    # holds 12 rows, so the refusal is the count binding and not the digest.
+    # holds 12 real rows, so the refusal is the row binding and not the digest.
     jsonl.write_text(
-        "".join('{"i": %d}\n' % i for i in range(12)), encoding="utf-8")
+        "".join(json.dumps(_row(i, gate_id=gid, commit=commit)) + "\n"
+                for i in range(12)), encoding="utf-8")
     forged["records_sha256"] = qgate._records_sha256(jsonl)
     pointer.write_text(json.dumps(forged), encoding="utf-8")
     assert qgate.preflight(gid, build, repo) == (
         True, "gate green and bound to this build")
+
+
+def test_preflight_refuses_an_artifact_of_line_shaped_junk(tmp_path):
+    """A3: counting non-blank LINES accepted any content, so a stated N could
+    be supported by N lines of `{"junk": true}`. The artifact must carry gate
+    records, not bytes that happen to be line-shaped."""
+    repo, commit = _git_repo(tmp_path)
+    build = tmp_path / "build"
+    gid = qgate.mint_gate_id(commit, "pass", TS)
+    run_dir = build / "e0" / gid
+    run_dir.mkdir(parents=True)
+    jsonl = run_dir / e0_gate.GATE_RECORDS
+    rec = {"commit": commit, "verdict": "pass", "timestamp": TS,
+           "gate_id": gid, "total_tests": 12, "passed_tests": 12,
+           "gate_preflight": gid, "records_file": e0_gate.GATE_RECORDS,
+           "records_dir": gid}
+
+    def _publish(text):
+        jsonl.write_text(text, encoding="utf-8")
+        rec["records_sha256"] = qgate._records_sha256(jsonl)
+        p = build / "e0" / "latest-gate.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(rec), encoding="utf-8")
+        return qgate.preflight(gid, build, repo)
+
+    twelve_junk = "".join('{"junk": true}\n' for _ in range(12))
+    ok, why = _publish(twelve_junk)
+    assert ok is False, "12 junk lines must not satisfy a stated N of 12"
+    assert "not a gate record" in why, why
+
+    ok, why = _publish('not json at all\n' * 12)
+    assert ok is False and "not JSON" in why, why
+
+    ok, why = _publish("".join('["a", "list"]\n' for _ in range(12)))
+    assert ok is False and "not a JSON object" in why, why
+
+    # Positive control: real rows still verify, so the screen above is
+    # refusing content and not merely refusing everything.
+    ok, why = _publish("".join(json.dumps(_row(i, gate_id=gid, commit=commit))
+                               + "\n" for i in range(12)))
+    assert (ok, why) == (True, "gate green and bound to this build"), why
 
 
 def test_gate_contract_refuses_a_gate_id_that_cannot_name_a_gate():
@@ -532,21 +676,62 @@ def test_a_red_result_cannot_be_retained_as_a_passing_row(tmp_path):
 
 
 def test_pointer_records_a_run_dir_the_consumer_can_resolve(tmp_path):
-    """MEDIUM: a nested run dir lost its intermediate components.
+    """A nested run dir keeps its intermediate components.
 
     _latest_pointer's `except ValueError: manifest.parent.name` stored only
     "runX" for build/exp/runX, so preflight looked in build/e0/runX and
     refused a genuinely green record. The path is now build-relative.
+
+    The run dir must still be NAMED BY THE GATE ID (C1): a manifest pointing
+    at any other in-tree directory was satisfiable by a same-byte copy of the
+    artifact once the original was gone. A nested layout under the id keeps
+    both properties.
     """
     repo, commit = _git_repo(tmp_path)
     build = tmp_path / "build"
     gid = qgate.mint_gate_id(commit, "pass", TS)
     _, manifest = e0_gate.write_records(
-        build / "exp" / "runX",
+        build / "exp" / gid,
         _report(gid, commit=commit, total=1, passed=1), {"c_a": True})
     e0_gate._latest_pointer(build, manifest)
 
     body = json.loads((build / "e0" / "latest-gate.json").read_text())
-    assert Path(body["records_dir"]).parts == ("exp", "runX")
+    assert Path(body["records_dir"]).parts == ("exp", gid)
     ok, why = qgate.preflight(gid, build, repo)
     assert ok is True, why
+
+
+def test_write_records_refuses_a_partial_cases_mapping(tmp_path):
+    """The writer's partial-`cases` guard had no test.
+
+    `if cases and name in cases` silently substituted the minimal row for a
+    test ctest had reported but which was missing from the mapping, so a
+    partial `cases` produced a degraded artifact indistinguishable from a
+    deliberately minimal one. An EMPTY dict still means "no JUnit retained"
+    and must take the honest fallback -- only a populated-but-incomplete
+    mapping is an error.
+    """
+    repo, commit = _git_repo(tmp_path)
+    build = tmp_path / "build"
+    gid = qgate.mint_gate_id(commit, "pass", TS)
+
+    # Populated but missing one name the RESULTS map reported: refused.
+    with pytest.raises(RuntimeError) as e:
+        e0_gate.write_records(
+            build / "partial",
+            _report(gid, commit=commit, total=2, passed=2),
+            {"c_a": True, "c_b": True},
+            cases={"c_a": _case("c_a")})
+    assert "absent from them" in str(e.value)
+
+    # Empty: the honest minimal fallback, and the record still validates.
+    _, mpath = e0_gate.write_records(
+        build / "empty", _report(gid, commit=commit, total=1, passed=1),
+        {"c_a": True}, cases={})
+    body = json.loads(mpath.read_text(encoding="utf-8"))
+    assert body["total_tests"] == 1
+    assert vs.validate_set(
+        [vs.per_test_from_junit({"name": "c_a", "time": "0.1",
+                                 "status": "run", "failed": False,
+                                 "ran": True},
+                                commit, gid)], "per-test") == 1

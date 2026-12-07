@@ -31,25 +31,78 @@ def _run_with(extra_entry):
 
 
 def test_harness_reports_a_surviving_mutation():
-    """A docstring-only edit cannot break behaviour, so it MUST survive."""
+    """A mutation the suite cannot detect must exit 1 and be NAMED.
+
+    The entry is deliberately NOT labelled `control:` -- a control surviving
+    is the healthy result (exit 0), while an ordinary mutant surviving is a
+    weak-test finding (exit 1). An earlier version of this test injected a
+    control, so after controls were split out it was asserting the wrong
+    contract.
+    """
+    rc, out = _run_with(
+        '    ("scratch: docstring-only edit must survive",\n'
+        '     "analysis/stats.py",\n'
+        '     "Supplies NUMBERS",\n'
+        '     "Supplies NUMBERS at all"),')
+    assert rc == 1, "a survivor must exit 1, got %d\n%s" % (rc, out[-2000:])
+    assert "scratch: docstring-only edit must survive" in out
+
+
+def test_harness_treats_a_surviving_control_as_healthy():
+    """A `control:` entry that survives is the EXPECTED result and must exit 0.
+
+    This is the distinction that makes exit 0 reachable at all: if controls
+    counted as survivors, the harness could never print a clean run, so the
+    gate was inert while appearing to be enforced.
+    """
     rc, out = _run_with(
         '    ("control: docstring-only edit must survive",\n'
         '     "analysis/stats.py",\n'
         '     "Supplies NUMBERS",\n'
         '     "Supplies NUMBERS at all"),')
-    assert rc == 1, "a survivor must exit 1, got %d\n%s" % (rc, out[-2000:])
-    assert "control: docstring-only edit must survive" in out
+    assert rc == 0, "a surviving control must exit 0, got %d\n%s" % (rc,
+                                                                    out[-2000:])
+    assert "CONTROL-OK" in out, out[-2000:]
 
 
 def test_harness_reports_a_drifted_pattern():
-    """A pattern that is not in the file must be reported, not ignored."""
+    """A pattern that is not in the file must be reported, not ignored.
+
+    The startup detector classifies a pattern absent from its target as a
+    STALE MUTATION (exit 4) -- it cannot tell a drifted entry from one left
+    applied by an interrupted run, and refuses to measure either way. That is
+    the correct refusal: silently skipping would under-report, and running
+    would measure a tree it cannot vouch for. The in-loop SKIPPED path (exit
+    2) covers a pattern that IS present but whose patch is a no-op.
+    """
     rc, out = _run_with(
-        '    ("control: pattern that does not exist",\n'
+        '    ("scratch: pattern that does not exist",\n'
         '     "analysis/stats.py",\n'
         '     "this literal is definitely not in stats.py",\n'
         '     "nor is this"),')
-    assert rc == 2, "a skip must exit 2, got %d\n%s" % (rc, out[-2000:])
-    assert "SKIPPED" in out or "control: pattern that does not exist" in out
+    assert rc in (2, 4), "a drifted pattern must exit 2 or 4, got %d\n%s" % (
+        rc, out[-2000:])
+    assert "SKIPPED" in out or "STALE" in out or "scratch" in out
+
+
+def test_harness_exits_3_when_a_control_is_wrongly_caught():
+    """A control edits nothing behavioural, so catching it means the harness is
+    reporting a detection it cannot justify. That over-reports, which is worse
+    than a survivor (which under-reports), so it gets its own exit code.
+
+    The entry reuses a mutation the suite DOES detect, but labels it
+    `control:` -- so the harness must flag it as a wrongly-caught control
+    rather than counting it as a legitimate CAUGHT. Using a pattern that does
+    not exist would only exercise the skip path (exit 2).
+    """
+    rc, out = _run_with(
+        '    ("control: this control WILL be caught",\n'
+        '     "analysis/vector_schema.py",\n'
+        '     "\\"gate_commit\\": gate_commit,",\n'
+        '     "\\"gate_commit\\": None,"),')
+    assert rc == 3, "a wrongly-caught control must exit 3, got %d\n%s" % (
+        rc, out[-2000:])
+    assert "CONTROL-CAUGHT" in out or "CONTROLS THAT WERE WRONGLY CAUGHT" in out
 
 
 def test_harness_restores_every_file_it_touches():

@@ -130,6 +130,39 @@ def test_per_test_and_per_vector_shapes_are_distinct():
     assert "test_name" not in PER_VECTOR_FIELDS
 
 
+def _pt(name="c_sha256", **over):
+    """A valid per-test record, built through the real producer."""
+    rec = per_test_from_junit({"name": name, "time": "0.42",
+                              "status": "run", "failed": False,
+                              "ran": True},
+                              gate_commit=None, gate_id=None)
+    rec.update(over)
+    return rec
+
+
+def test_per_test_record_validates():
+    assert validate(_pt(), "per-test") is True
+
+
+def test_unsafe_test_name_is_refused():
+    """The per-test `test_name` screen is the sibling of the per-vector
+    `vector_id` screen and had NO test, so it could be deleted silently. A
+    name reaches a path component and a log line, so it is screened."""
+    for bad in ("../../evil", "..\\..\\evil", "a/b", "a\\b", ".", "..",
+                "c:name", " padded", "padded ", "has\x01ctrl", "x" * 129):
+        with pytest.raises(SchemaError):
+            validate(_pt(test_name=bad), "per-test")
+
+
+def test_unsafe_level_is_refused():
+    """`level` is a documented placeholder (None) until B-10.1's table lands,
+    but when a producer DOES supply one it must still be screenable."""
+    for bad in ("../evil", "a/b", ".", "..", "x:y", " padded", "x" * 65,
+                "has\x01ctrl"):
+        with pytest.raises(SchemaError):
+            validate(_pt(level=bad), "per-test")
+
+
 def test_forms_constant_names_the_two_record_forms():
     """FORMS lists the shapes that HAVE a field table.
 
@@ -139,6 +172,21 @@ def test_forms_constant_names_the_two_record_forms():
     assert set(FORMS) == {"per-test", "per-vector"}
     for f in FORMS:
         assert fields_for(f)
+
+
+def test_fields_for_returns_a_copy_not_the_live_table():
+    """The docstring promises a copy; handing out the live table lets any
+    caller add a field and silently widen validate() process-wide. Nothing
+    asserted this, so returning the live dict left the suite green."""
+    for form in FORMS:
+        table = fields_for(form)
+        table["_injected_by_a_caller"] = str
+        assert "_injected_by_a_caller" not in fields_for(form)
+        # ...and validate() must not have been widened by that mutation.
+        rec = _pv() if form == "per-vector" else _pt()
+        rec["_injected_by_a_caller"] = "x"
+        with pytest.raises(SchemaError):
+            validate(rec, form)
 
 
 # ---------------- G5 monotonic run ids -----------------------------
