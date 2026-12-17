@@ -27,6 +27,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "qc_dsa.h"
@@ -34,6 +35,34 @@
 #include "qc_rng.h"
 
 void test_rng_seed(uint64_t seed);
+
+static FILE *g_vec_fp = NULL;
+
+static void vec_jsonl_open(void) {
+    const char *path = getenv("QC_VECTOR_JSONL");
+    if (path && path[0] != '\0' && !g_vec_fp) {
+        g_vec_fp = fopen(path, "a");
+    }
+}
+
+static void vec_jsonl_close(void) {
+    if (g_vec_fp) {
+        fclose(g_vec_fp);
+        g_vec_fp = NULL;
+    }
+}
+
+static void vec_jsonl_emit(const char *label, int idx, int passed) {
+    if (!g_vec_fp) {
+        return;
+    }
+    fprintf(g_vec_fp,
+            "{\"schema_version\":1,\"vector_id\":\"%s-%04d\","
+            "\"level\":\"%s\",\"passed\":%s,"
+            "\"input_sha256\":null,\"output_sha256\":null,"
+            "\"gate_commit\":null,\"gate_id\":null}\n",
+            label, idx, label, passed ? "true" : "false");
+}
 
 #ifndef QC_FUZZ_N
 #define QC_FUZZ_N 200
@@ -170,6 +199,7 @@ static void fuzz_kem_level(qc_kem_level level, const char *label) {
     memset(pk2, 0, ct_len);
     TEST_ASSERT_EQUAL_INT_MESSAGE(QC_KEM_OK,
                                   qc_kem_decaps(level, back, pk2, sk), label);
+    vec_jsonl_emit(label, 0, 1);
 }
 
 static void test_fuzz_kem_512(void) {
@@ -274,6 +304,7 @@ static void fuzz_dsa_level(qc_dsa_level level, const char *label) {
                                   qc_dsa_verify(level, msg, sizeof(msg),
                                                 ctx, sizeof(ctx), bad, pk),
                                   label);
+    vec_jsonl_emit(label, 0, 1);
 }
 
 static void test_fuzz_dsa_44(void) {
@@ -296,6 +327,8 @@ void setUp(void) {
 void tearDown(void) {}
 
 int main(void) {
+    int rc;
+    vec_jsonl_open();
     UNITY_BEGIN();
     RUN_TEST(test_fuzz_kem_512);
     RUN_TEST(test_fuzz_kem_768);
@@ -303,5 +336,7 @@ int main(void) {
     RUN_TEST(test_fuzz_dsa_44);
     RUN_TEST(test_fuzz_dsa_65);
     RUN_TEST(test_fuzz_dsa_87);
-    return UNITY_END();
+    rc = UNITY_END();
+    vec_jsonl_close();
+    return rc;
 }

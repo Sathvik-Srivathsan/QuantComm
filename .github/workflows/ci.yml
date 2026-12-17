@@ -101,6 +101,10 @@ jobs:
         run: cmake --build build
       - name: run E0 gate
         run: python tools/e0_gate.py
+      - name: E0 negative fault-injection probe (B-50.5)
+        run: python tools/e0_neg_probe.py
+      - name: E1 gated end-to-end contract check (B-51)
+        run: python tools/e1_smoke_check.py --gated
       # Minted record uploaded as an artifact: B-50.4 requires gate records
       # retained for the project lifetime, and B-51/B-52 record the gate ID
       # of their exact build.

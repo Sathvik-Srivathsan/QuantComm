@@ -32,12 +32,20 @@ def _load_driver():
     return mod
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    gated = "--gated" in argv
     if not BENCH.exists():
         print(f"contract check: bench not built at {BENCH}", file=sys.stderr)
         return 3
 
     driver = _load_driver()
+    if gated:
+        ok, why = driver.require_gate(REPO / "build")
+        if not ok:
+            print(f"contract check: require_gate refused: {why}", file=sys.stderr)
+            return 1
     proc = subprocess.run([str(BENCH), "contract-check", "2"],
                           capture_output=True, text=True)
     if proc.returncode != 0:

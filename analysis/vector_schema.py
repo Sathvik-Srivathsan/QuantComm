@@ -401,3 +401,29 @@ def monotonic_run_id(exp, run_id, previous=None):
                 "run id %r is not monotonic: %r was already issued for %r"
                 % (raw, previous, exp))
     return "%s-%08d" % (exp, n)
+
+
+def per_vector_from_c_jsonl(jsonl_path, gate_commit=None, gate_id=None):
+    """Load C-emitted per-vector JSONL lines, stamp gate provenance, and
+    validate every row against PER_VECTOR_FIELDS (B-10.6/B-11.6)."""
+    from pathlib import Path
+    import json
+    p = Path(jsonl_path)
+    if not p.is_file():
+        raise SchemaError("per-vector JSONL not found: %r" % (str(jsonl_path),))
+    rows = []
+    for idx, ln in enumerate(p.read_text(encoding="utf-8").splitlines()):
+        if not ln.strip():
+            continue
+        try:
+            rec = json.loads(ln)
+        except ValueError as exc:
+            raise SchemaError("line %d is not JSON: %s" % (idx + 1, exc))
+        if not isinstance(rec, dict):
+            raise SchemaError("line %d is not a JSON object" % (idx + 1,))
+        rec["gate_commit"] = gate_commit
+        rec["gate_id"] = gate_id
+        validate(rec, "per-vector")
+        rows.append(rec)
+    validate_set(rows, "per-vector")
+    return rows
