@@ -43,7 +43,7 @@ THIRTY_THREE = {
     "select_anchor",
 }
 
-SUBMODULES = {"attacks", "campaign", "clock", "control", "device", "gate", "network", "runner",
+SUBMODULES = {"ablate", "attacks", "campaign", "clock", "control", "device", "gate", "network", "runner",
               "scenarios", "simtag", "streams", "systems", "traces",
               "validity"}
 
